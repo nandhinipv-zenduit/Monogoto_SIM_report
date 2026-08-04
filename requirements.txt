@@ -1,0 +1,10 @@
+# Third-party packages actually imported by monogoto_sim_report.py.
+# (aiolimiter and tqdm are deliberately NOT here — the FloLive script uses
+# them for its per-SIM concurrency, but the Monogoto script fetches one
+# bulk report instead, so it imports neither.)
+
+aiohttp>=3.9          # async HTTP for the Monogoto API
+yarl>=1.9             # URL(..., encoded=True) — stops the query string being re-encoded
+requests>=2.31        # synchronous calls to the Zoho Analytics REST API
+pandas>=2.0           # dataframes / merges / groupby
+XlsxWriter>=3.1       # engine="xlsxwriter" in pd.ExcelWriter
