@@ -87,18 +87,25 @@ from yarl import URL
 # CONFIG
 # ==========================================================
 MONOGOTO = {
-    "base_url": "https://console.monogoto.io",
-    # Your Monogoto console login (the same one you're logged into Chrome
-    # with). Prefer a dedicated service account if your org has one.
-    "username": "",   # TODO: your Monogoto console username/email
-    "password": "",   # TODO: your Monogoto console password
+    "base_url": os.getenv("MONOGOTO_BASE_URL", "https://console.monogoto.io"),
+    # Credentials come from environment variables so that NOTHING SECRET is
+    # ever stored in this file - important because this repo is public.
+    # Set MONOGOTO_USERNAME / MONOGOTO_PASSWORD locally (PyCharm run config
+    # or your shell) and as GitHub Actions repository secrets for the
+    # scheduled run. Prefer a dedicated service account over a personal login.
+    "username": os.getenv("MONOGOTO_USERNAME", ""),
+    "password": os.getenv("MONOGOTO_PASSWORD", ""),
 }
 
 THINGS_PAGE_LIMIT = 50      # hard API cap - larger values are rejected
 THINGS_PAGE_DELAY = 0.05    # small politeness delay between pages (no documented rate limit)
 REPORT_POLL_SECONDS = 5
 REPORT_TIMEOUT_SECONDS = int(os.getenv("MONOGOTO_REPORT_TIMEOUT_SECONDS", "600"))
-OUTPUT_EXCEL = r"C:\Users\suppo\PyCharmMiscProject\.venv\Billing_audit_engine\OP\monogoto_sim_report.xlsx"
+
+# NOTE: there is deliberately no Excel/CSV output. Zoho Analytics is the
+# only destination, so nothing is written to disk and the script needs no
+# writable output directory - which also means it runs cleanly on a CI
+# runner with no path configuration at all.
 
 # ==========================================================
 # SMALL SHARED HELPERS
@@ -1010,6 +1017,13 @@ def prepare_for_zoho(df, day):
 # ==========================================================
 # MAIN
 # ==========================================================
+def _print_run_summary(df_base, df_no_customer_in_zenduone, day):
+    unmapped = df_no_customer_in_zenduone.shape[0]
+    print(f"📊 ICCIDs without a matching row in the Zenduit Devices (analytics) view: {unmapped}")
+    print(f"📊 Total Monogoto usage for {day}: {df_base['Monogoto_MB_Usage'].sum():,.2f} MB")
+    print(df_base["SIM_Status"].value_counts(dropna=False))
+
+
 async def main():
     if not MONOGOTO["username"] or not MONOGOTO["password"]:
         raise RuntimeError(
@@ -1078,44 +1092,25 @@ async def main():
         ~df_base["ICCID"].astype(str).str.strip().isin(device_iccids)
         ]
 
-    df_account_summary = (
-        df_base[df_base["AccountId"].notna()]
-        .groupby(["AccountId", "Analytics_Customer_Name"], dropna=False)
-        .agg(
-            iccid_count=("ICCID", "nunique"),
-            monogoto_usage_mb=("Monogoto_MB_Usage", "sum"),
-            zenduit_usage_mb=("Zenduit_Usage_MB", "sum")
-        )
-        .reset_index()
-    )
-
-    print("🔹 Writing Excel file...")
-    os.makedirs(os.path.dirname(OUTPUT_EXCEL), exist_ok=True)
-    with pd.ExcelWriter(OUTPUT_EXCEL, engine="xlsxwriter") as writer:
-        df_base.to_excel(writer, sheet_name="base_combined", index=False)
-        df_no_customer_in_zenduone.to_excel(writer, sheet_name="no_customer_in_zenduone", index=False)
-        df_account_summary.to_excel(writer, sheet_name="account_usage_summary", index=False)
-    print(f"✅ DONE → Excel written to {OUTPUT_EXCEL}")
-
     # ===== PUSH THE COMBINED TABLE INTO ZOHO ANALYTICS =====
-    # Excel is written FIRST and the upload is wrapped in try/except so a
-    # Zoho-side problem (expired token, missing write scope, Analytics
-    # outage) can't cost you the local report - same defensive stance the
-    # Analytics *reads* take earlier in this script.
+    # Zoho is now the ONLY output (no Excel), which changes the failure
+    # policy: an upload failure is no longer something to shrug off, because
+    # nothing else is produced. It is therefore re-raised so the process
+    # exits non-zero and the scheduled GitHub Actions run goes RED instead of
+    # reporting success while having written nothing.
     print(f"🔹 Pushing base_combined to Zoho Analytics table '{ZOHO_TARGET_TABLE_NAME}'...")
     try:
         df_for_zoho = prepare_for_zoho(df_base, day)
         write_token = get_zoho_write_token()
         zoho_replace_table(df_for_zoho, ZOHO_TARGET_TABLE_NAME, write_token)
     except Exception as e:
-        print(f"⚠️ Zoho Analytics upload failed: {e}")
-        print("   The Excel file above is unaffected. Fix the cause and re-run, or load "
-              "the Excel manually - nothing else in this run depends on the upload.")
+        # Print the run summary first so the diagnostics aren't lost in the
+        # traceback, then fail loudly.
+        _print_run_summary(df_base, df_no_customer_in_zenduone, day)
+        print(f"❌ Zoho Analytics upload FAILED: {e}")
+        raise
 
-    unmapped_iccid_count = df_no_customer_in_zenduone.shape[0]
-    print(f"📊 ICCIDs without a matching row in the Zenduit Devices (analytics) view: {unmapped_iccid_count}")
-    print(f"📊 Total Monogoto usage for {day}: {df_base['Monogoto_MB_Usage'].sum():,.2f} MB")
-    print(df_base["SIM_Status"].value_counts(dropna=False))
+    _print_run_summary(df_base, df_no_customer_in_zenduone, day)
 
 
 # ==========================================================
