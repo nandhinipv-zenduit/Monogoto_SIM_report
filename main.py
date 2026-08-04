@@ -473,7 +473,13 @@ async def fetch_usage_report(token, customer_id, day):
 ZOHO_ANALYTICS_DOMAIN = os.getenv("ZOHO_ANALYTICS_DOMAIN", "analyticsapi.zoho.com")
 ZOHO_ACCOUNTS_DOMAIN = os.getenv("ZOHO_ACCOUNTS_DOMAIN", "accounts.zoho.com")
 ZOHO_ANALYTICS_API = f"https://{ZOHO_ANALYTICS_DOMAIN}/restapi/v2"
-ZOHO_ORG_ID = os.getenv("ZOHO_ORG_ID", "67409019")
+# NOTE: os.getenv(name, default) only returns the default when the variable is
+# UNSET. In GitHub Actions `ZOHO_ORG_ID: ${{ secrets.ZOHO_ORG_ID }}` sets the
+# variable to an EMPTY STRING when that secret doesn't exist, so the default
+# never kicks in and the ZANALYTICS-ORGID header goes out blank — which Zoho
+# reports as ORGID_NOT_PRESENT_IN_THE_HEADER (errorCode 8083). Treating
+# blank/whitespace as "unset" is what makes the fallback actually apply.
+ZOHO_ORG_ID = (os.getenv("ZOHO_ORG_ID") or "").strip() or "67409019"
 ZOHO_ANALYTICS_WORKSPACE_ID = "953790000013364003"
 ZOHO_ANALYTICS_ZENDUIT_DEVICES_VIEW_ID = "953790000054827175"   # "Zenduit Devices" view
 ZOHO_ANALYTICS_ACCOUNTS_VIEW_ID = "953790000013364024"          # "Accounts" view
@@ -522,6 +528,8 @@ def _report_zoho_credential_sources():
         "refresh_token": _ZOHO_REFRESH_TOKEN_SRC,
     }
     print(f"Zoho credentials sourced from env vars: {srcs}")
+    print(f"Zoho org id in use: {ZOHO_ORG_ID!r} "
+          f"(env ZOHO_ORG_ID={os.environ.get('ZOHO_ORG_ID')!r})")
 
     unset = [k for k, v in srcs.items() if v is None]
     if unset:
@@ -576,7 +584,12 @@ def _zoho_headers(token):
 
 def _zoho_create_job(token, view_id):
     url = f"{ZOHO_ANALYTICS_API}/bulk/workspaces/{ZOHO_ANALYTICS_WORKSPACE_ID}/views/{view_id}/data"
-    params = {"CONFIG": json.dumps({"responseFormat": "csv"}, separators=(",", ":"))}
+    # Org id is sent in the payload as well as the header — belt and braces
+    # against the ORGID_NOT_PRESENT_IN_THE_HEADER (8083) rejection.
+    params = {
+        "CONFIG": json.dumps({"responseFormat": "csv"}, separators=(",", ":")),
+        "ZANALYTICS-ORGID": str(ZOHO_ORG_ID),
+    }
     resp = requests.get(url, params=params, headers=_zoho_headers(token), timeout=60)
     if resp.status_code >= 400:
         raise RuntimeError(f"Zoho Analytics create-export-job (view {view_id}) failed: "
@@ -880,7 +893,8 @@ def _zoho_write_headers(token):
 def zoho_find_view_id(token, table_name):
     """Resolve a table NAME to its viewId. Returns None if it doesn't exist."""
     url = f"{ZOHO_ANALYTICS_API}/workspaces/{ZOHO_ANALYTICS_WORKSPACE_ID}/views"
-    r = requests.get(url, headers=_zoho_write_headers(token), timeout=60)
+    r = requests.get(url, params={"ZANALYTICS-ORGID": str(ZOHO_ORG_ID)},
+                     headers=_zoho_write_headers(token), timeout=60)
     if r.status_code != 200:
         print(f"⚠️ Couldn't list Zoho views ({r.status_code}): {r.text[:300]} — "
               f"will attempt to create '{table_name}' as a new table.")
@@ -905,9 +919,15 @@ def _zoho_post_import(url, config, csv_bytes, token, filename):
     files = {"FILE": (filename, csv_bytes, "text/csv")}
     config_json = json.dumps(config, separators=(",", ":"))
 
+    # Org id rides along in the payload too (form field / query string), in
+    # addition to the ZANALYTICS-ORGID header set by _zoho_write_headers.
+    org_id = str(ZOHO_ORG_ID)
     attempts = [
-        ("CONFIG as form field", {"url": url, "data": {"CONFIG": config_json}}),
-        ("CONFIG in query string", {"url": f"{url}?CONFIG={quote(config_json, safe='')}",
+        ("CONFIG as form field", {"url": url,
+                                  "data": {"CONFIG": config_json,
+                                           "ZANALYTICS-ORGID": org_id}}),
+        ("CONFIG in query string", {"url": f"{url}?CONFIG={quote(config_json, safe='')}"
+                                           f"&ZANALYTICS-ORGID={quote(org_id, safe='')}",
                                     "data": None}),
     ]
     last = None
