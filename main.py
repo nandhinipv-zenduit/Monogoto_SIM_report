@@ -83,6 +83,24 @@ from yarl import URL
 #   - Monogoto publishes NO rate limits. Page fetching is therefore
 #     serialised with a small polite delay rather than fanned out.
 # ==========================================================
+# WHAT WAS FIXED ON 24 DEC 2026
+# ==========================================================
+#   1) SIMs are matched to Zenduit Devices on the first 19 digits of the
+#      ICCID (see _iccid_key), preferring an Active device. Exact matching
+#      found a device for only 150 of 1,104 SIMs; the overconsumption
+#      report, which already uses this rule, finds 661.
+#   2) A usage report that fails (template rejected, report not ready in
+#      time, download refused, columns not recognised) used to be loaded as
+#      0 MB for every SIM while the run showed green. Usage is now left
+#      BLANK in that case and the run is marked FAILED.
+#   3) The run stops before the upload when a Zoho lookup comes back empty,
+#      instead of replacing the table with blank customer names.
+#
+# ⚠️ ONE-TIME STEP IN ZOHO ANALYTICS (table Monogoto_daily_report): the
+# Monogoto_MB_Usage column was auto-detected as "Positive Number" (whole
+# numbers only), so every SIM's usage is rounded to the nearest MB and Zoho
+# flags a warning on every row. Change it to Decimal Number. The script
+# cannot do that itself.
 # ==========================================================
 # CONFIG
 # ==========================================================
@@ -118,6 +136,18 @@ def _numeric_fillna(series, fill=0):
     silences that and guarantees the column is actually summable downstream.
     """
     return pd.to_numeric(series, errors="coerce").fillna(fill)
+
+
+def _iccid_key(value):
+    """Key used to match a carrier ICCID to the SIM stored in Zenduit Devices.
+    The same SIM is written two ways: 19 digits (as Monogoto reports it) or
+    20 digits with the check digit on the end (as it is often typed into
+    Zenduit), sometimes with a trailing 'F'. Comparing the first 19 digits
+    matches both. Same rule as the overconsumption reports."""
+    digits = re.sub(r"\D", "", "" if value is None else str(value))
+    if len(digits) >= 19:
+        return digits[:19]
+    return digits or None
 
 
 def _find_col(df, candidates):
@@ -285,7 +315,12 @@ async def fetch_all_things(token, customer_id):
         out["ICCID"] = df[iccid_col].astype(str).str.strip()
 
     imsi_col = _find_col(df, ["ActiveMobileSubscriber", "IMSI", "imsi"])
-    out["IMSI"] = df[imsi_col].astype(str).str.strip() if imsi_col else None
+    if imsi_col:
+        # A SIM with no active subscriber has a null here; keep it blank
+        # rather than the literal text "None".
+        out["IMSI"] = df[imsi_col].map(lambda v: None if pd.isna(v) else str(v).strip())
+    else:
+        out["IMSI"] = None
 
     msisdn_col = _find_col(df, ["AddressSignal", "MSISDN", "msisdn"])
     out["MSISDN"] = df[msisdn_col] if msisdn_col else None
@@ -309,6 +344,9 @@ async def fetch_all_things(token, customer_id):
 # and not lifetimeDataUsage / searchCDR).
 # ==========================================================
 async def fetch_usage_report(token, customer_id, day):
+    """Usage for one day as DataFrame [ICCID, IMSI, Monogoto_MB_Usage].
+    Raises RuntimeError with the reason when the report can't be produced or
+    read; the caller must never turn that into 0 MB for every SIM."""
     headers = _mono_headers(token, customer_id)
     base = MONOGOTO["base_url"]
 
@@ -316,8 +354,6 @@ async def fetch_usage_report(token, customer_id, day):
     end_dt = start_dt + timedelta(days=1) - timedelta(seconds=1)
     start_ms, end_ms = _epoch_ms(start_dt), _epoch_ms(end_dt)
     report_name = f"zenduit_daily_{day.strftime('%Y%m%d')}"
-
-    empty = pd.DataFrame(columns=["ICCID", "IMSI", "Monogoto_MB_Usage"])
 
     async with aiohttp.ClientSession() as session:
         # --- Step 1: create the report template -----------------------
@@ -333,8 +369,7 @@ async def fetch_usage_report(token, customer_id, day):
                                 timeout=ClientTimeout(total=60)) as r:
             text = (await r.text()).strip()
             if r.status not in (200, 201):
-                print(f"⚠️ Monogoto create report-template failed: {r.status} — {text[:300]}")
-                return empty
+                raise RuntimeError(f"Monogoto create report-template failed: {r.status} — {text[:300]}")
         template_id = text.strip('"')
         print(f"  Monogoto report template created: {template_id} "
               f"(window {start_ms} -> {end_ms}, i.e. {day})")
@@ -344,8 +379,7 @@ async def fetch_usage_report(token, customer_id, day):
                                 headers=headers, timeout=ClientTimeout(total=60)) as r:
             text = (await r.text()).strip()
             if r.status not in (200, 201, 202):
-                print(f"⚠️ Monogoto generate-report failed: {r.status} — {text[:300]}")
-                return empty
+                raise RuntimeError(f"Monogoto generate-report failed: {r.status} — {text[:300]}")
         history_id = text.strip('"')
         print(f"  Monogoto report generation started: {history_id}")
 
@@ -358,13 +392,11 @@ async def fetch_usage_report(token, customer_id, day):
                                    timeout=ClientTimeout(total=60)) as r:
                 text = await r.text()
                 if r.status != 200:
-                    print(f"⚠️ Monogoto report-history/byTemplate failed: {r.status} — {text[:300]}")
-                    return empty
+                    raise RuntimeError(f"Monogoto report-history/byTemplate failed: {r.status} — {text[:300]}")
                 try:
                     body = json.loads(text)
                 except json.JSONDecodeError:
-                    print(f"⚠️ report-history/byTemplate returned non-JSON: {text[:300]}")
-                    return empty
+                    raise RuntimeError(f"Monogoto report-history/byTemplate returned non-JSON: {text[:300]}")
 
             entries = body.get("dbResponse") if isinstance(body, dict) else body
             entries = entries or []
@@ -387,9 +419,8 @@ async def fetch_usage_report(token, customer_id, day):
             await asyncio.sleep(REPORT_POLL_SECONDS)
 
         if not csv_path:
-            print(f"⚠️ Monogoto report {history_id} did not finish within "
-                  f"{REPORT_TIMEOUT_SECONDS}s. Usage will be empty this run.")
-            return empty
+            raise RuntimeError(f"Monogoto report {history_id} did not finish within "
+                               f"{REPORT_TIMEOUT_SECONDS}s")
 
         # --- Step 4: download the CSV ---------------------------------
         # The docs are explicit that '/' and '#' must be percent-encoded
@@ -399,8 +430,7 @@ async def fetch_usage_report(token, customer_id, day):
                                timeout=ClientTimeout(total=180)) as r:
             raw = await r.read()
             if r.status != 200:
-                print(f"⚠️ Monogoto CSV download failed: {r.status} — {raw[:300]!r}")
-                return empty
+                raise RuntimeError(f"Monogoto CSV download failed: {r.status} — {raw[:300]!r}")
             print(f"  downloaded Monogoto report CSV "
                   f"(Content-Type: {r.headers.get('Content-Type')}, {len(raw)} bytes)")
 
@@ -417,8 +447,7 @@ async def fetch_usage_report(token, customer_id, day):
     text = raw.decode("utf-8-sig", errors="replace")
     rows = list(csv.DictReader(io.StringIO(text), restkey="_extra_values"))
     if not rows:
-        print("⚠️ Monogoto report CSV parsed to zero rows.")
-        return empty
+        raise RuntimeError("Monogoto report CSV parsed to zero rows")
 
     print(f"--- Monogoto report CSV: {len(rows)} rows. Columns: {list(rows[0].keys())} ---")
     print(f"--- Sample row: {rows[0]} ---")
@@ -429,10 +458,10 @@ async def fetch_usage_report(token, customer_id, day):
     data_col = _find_col(df, ["Data", "Data (MB)", "Data_MB", "Total Data"])
 
     if not data_col or not (name_col or imsi_col):
-        print(f"⚠️ Couldn't identify the Thing Name/IMSI + Data columns in the Monogoto report "
-              f"(name_col={name_col!r}, imsi_col={imsi_col!r}, data_col={data_col!r}). "
-              f"Columns seen: {list(df.columns)}. Usage will be empty this run.")
-        return empty
+        raise RuntimeError(
+            f"couldn't identify the Thing Name/IMSI + Data columns in the Monogoto report "
+            f"(name_col={name_col!r}, imsi_col={imsi_col!r}, data_col={data_col!r}). "
+            f"Columns seen: {list(df.columns)}")
 
     out = pd.DataFrame()
     out["ICCID"] = df[name_col].map(_iccid_from_thing_name) if name_col else None
@@ -650,7 +679,7 @@ def _parse_zoho_export(text):
     return list(csv.DictReader(text.splitlines()))
 
 
-def fetch_analytics_view(token, view_id, label, retries=2, timeout_seconds=ZOHO_ANALYTICS_EXPORT_TIMEOUT_SECONDS):
+def fetch_analytics_view(token, view_id, label, retries=3, timeout_seconds=ZOHO_ANALYTICS_EXPORT_TIMEOUT_SECONDS):
     """
     Runs a Zoho Analytics bulk export job and returns the parsed rows as a
     list of dicts (empty list on failure).
@@ -673,12 +702,16 @@ def fetch_analytics_view(token, view_id, label, retries=2, timeout_seconds=ZOHO_
         except Exception as e:
             last_err = e
             print(f"⚠️ Zoho Analytics export for '{label}' failed on attempt {attempt}/{retries}: {e}")
+            if attempt < retries:
+                time.sleep(20 * attempt)
     print(f"⚠️ Zoho Analytics export for '{label}' failed after {retries} attempt(s) — "
           f"giving up. Last error: {last_err}")
     return []
 
 
-_ZENDUIT_DEVICE_COLUMNS = ["ICCID", "AccountId", "Device_Serial", "Zenduit_Data_Plan",
+# ICCID_KEY is only used to match SIMs (see _iccid_key) and is dropped before
+# the upload, so the Zoho table keeps exactly the columns it had.
+_ZENDUIT_DEVICE_COLUMNS = ["ICCID_KEY", "AccountId", "Device_Serial", "Zenduit_Data_Plan",
                            "CompanyName", "Zenduit_Usage_MB", "Zenduit_BillingStatus"]
 
 
@@ -747,17 +780,22 @@ def fetch_zenduit_devices_analytics(token):
         df[col_map["Zenduit_BillingStatus"]] if col_map["Zenduit_BillingStatus"] else None
     )
 
-    total_rows, unique_iccids = len(out), out["ICCID"].nunique()
-    if total_rows != unique_iccids:
-        print(f"ℹ️ Zenduit Devices (analytics) has {total_rows} rows for only "
-              f"{unique_iccids} unique ICCIDs — keeping the highest-Zenduit_Data_Plan "
-              f"row per ICCID (same tie-break the 1NCE/FloLive scripts use). If "
-              f"that's wrong for this view, tell me and I'll change the tie-break.")
+    # Match on the 19-digit key, and where one SIM sits on several device
+    # rows prefer an Active device, then the highest data plan.
+    out["ICCID_KEY"] = out["ICCID"].map(_iccid_key)
+    out = out[out["ICCID_KEY"].notna()].drop(columns=["ICCID"])
+    total_rows, unique_sims = len(out), out["ICCID_KEY"].nunique()
+    if total_rows != unique_sims:
+        print(f"ℹ️ Zenduit Devices (analytics) has {total_rows} rows with a SIM for only "
+              f"{unique_sims} unique SIMs — keeping an Active device first, then the "
+              f"highest Zenduit_Data_Plan.")
+    out["_active"] = out["Zenduit_BillingStatus"].astype(str).str.strip().str.lower().eq("active")
     out = (
-        out.sort_values("Zenduit_Data_Plan", ascending=False)
-           .drop_duplicates(subset=["ICCID"], keep="first")
+        out.sort_values(["_active", "Zenduit_Data_Plan"], ascending=False)
+           .drop_duplicates(subset=["ICCID_KEY"], keep="first")
+           .drop(columns=["_active"])
     )
-    return out
+    return out[_ZENDUIT_DEVICE_COLUMNS]
 
 
 def fetch_account_name_lookup(token):
@@ -1040,7 +1078,8 @@ def prepare_for_zoho(df, day):
 def _print_run_summary(df_base, df_no_customer_in_zenduone, day):
     unmapped = df_no_customer_in_zenduone.shape[0]
     print(f"📊 ICCIDs without a matching row in the Zenduit Devices (analytics) view: {unmapped}")
-    print(f"📊 Total Monogoto usage for {day}: {df_base['Monogoto_MB_Usage'].sum():,.2f} MB")
+    usage = pd.to_numeric(df_base["Monogoto_MB_Usage"], errors="coerce")
+    print(f"📊 Total Monogoto usage for {day}: {usage.sum():,.2f} MB across {int((usage > 0).sum())} SIMs")
     print(df_base["SIM_Status"].value_counts(dropna=False))
 
 
@@ -1073,29 +1112,49 @@ async def main():
             d_account_name_lookup = pd.DataFrame(columns=["AccountId", "Analytics_Customer_Name"])
         return d_devices, d_account_name_lookup
 
+    async def usage_chain():
+        # A usage problem is kept as a message instead of crashing here, so
+        # the SIM list and device mapping can still be loaded; the run is
+        # then marked FAILED at the end.
+        try:
+            return await fetch_usage_report(token, customer_id, day), None
+        except Exception as e:
+            print(f"⚠️ Monogoto usage for {day} could not be read: {e}")
+            return None, str(e)
+
     print("🔹 Fetching Monogoto usage report, and Zoho Analytics device/account data, concurrently...")
-    df_usage, (df_z_devices, df_account_name_lookup) = await asyncio.gather(
-        fetch_usage_report(token, customer_id, day),
+    (df_usage, usage_problem), (df_z_devices, df_account_name_lookup) = await asyncio.gather(
+        usage_chain(),
         asyncio.to_thread(zoho_analytics_chain),
     )
 
-    # Join usage on ICCID where the report gave us one, else fall back to
-    # IMSI (same pattern as the Telenor script).
-    if "ICCID" in df_usage.columns and df_usage["ICCID"].notna().any():
+    # Join usage on ICCID where the report gave us one, else fall back to IMSI.
+    if df_usage is not None:
+        key = "ICCID" if df_usage["ICCID"].notna().any() else "IMSI"
         df_base = df_base.merge(
-            df_usage[["ICCID", "Monogoto_MB_Usage"]].dropna(subset=["ICCID"]),
-            on="ICCID", how="left")
-    elif "IMSI" in df_usage.columns and df_usage["IMSI"].notna().any():
-        df_base = df_base.merge(
-            df_usage[["IMSI", "Monogoto_MB_Usage"]].dropna(subset=["IMSI"]),
-            on="IMSI", how="left")
+            df_usage[[key, "Monogoto_MB_Usage"]].dropna(subset=[key]), on=key, how="left")
+        sims_with_usage = int(df_base["Monogoto_MB_Usage"].notna().sum())
+        print(f"✅ Usage matched to {sims_with_usage} of {len(df_base)} SIMs by {key}")
+        if sims_with_usage == 0:
+            usage_problem = (f"usage was read but matched no SIM by {key}. "
+                             f"Sample SIM values: {df_base[key].head(3).tolist()} | "
+                             f"sample usage values: {df_usage[key].head(3).tolist()}")
+    if usage_problem:
+        # Left BLANK, not 0: a failed read must never look like "no traffic".
+        df_base["Monogoto_MB_Usage"] = None
     else:
-        df_base["Monogoto_MB_Usage"] = 0
+        # The report was read, so a SIM with no rows really used nothing.
+        df_base["Monogoto_MB_Usage"] = _numeric_fillna(df_base["Monogoto_MB_Usage"])
 
     print(f"✅ Zenduit devices (analytics) fetched: {len(df_z_devices)}")
 
-    # Step 1: Monogoto (ICCID) <-> Zoho Analytics "Zenduit Devices" view.
-    df_base = df_base.merge(df_z_devices, on="ICCID", how="left")
+    # Step 1: Monogoto (ICCID) <-> Zoho Analytics "Zenduit Devices" view,
+    # matched on the first 19 digits of the ICCID (see _iccid_key).
+    df_base["ICCID_KEY"] = df_base["ICCID"].map(_iccid_key)
+    df_base = df_base.merge(df_z_devices, on="ICCID_KEY", how="left")
+    device_keys = set(df_z_devices["ICCID_KEY"].dropna())
+    print(f"✅ SIMs matched to a Zenduit device: "
+          f"{int(df_base['ICCID_KEY'].isin(device_keys).sum())} of {len(df_base)}")
     df_base["Zenduit_Usage_MB"] = _numeric_fillna(df_base["Zenduit_Usage_MB"])
 
     # Step 2: AccountId -> Account Name via the Zoho Analytics Accounts table.
@@ -1103,14 +1162,27 @@ async def main():
     print(f"✅ Account Name lookup merged: "
           f"{df_base['Analytics_Customer_Name'].notna().sum()} / {len(df_base)} SIMs matched")
 
-    df_base["Monogoto_MB_Usage"] = _numeric_fillna(df_base["Monogoto_MB_Usage"])
     df_base["Zenduit_Data_Plan"] = _numeric_fillna(df_base["Zenduit_Data_Plan"])
 
-    device_iccids = set(df_z_devices["ICCID"].dropna().astype(str).str.strip())
     df_no_customer_in_zenduone = df_base[
-        df_base["ICCID"].notna() &
-        ~df_base["ICCID"].astype(str).str.strip().isin(device_iccids)
-        ]
+        df_base["ICCID"].notna() & ~df_base["ICCID_KEY"].isin(device_keys)
+    ].drop(columns=["ICCID_KEY"])
+    df_base = df_base.drop(columns=["ICCID_KEY"])
+
+    # Stop BEFORE the upload when a Zoho lookup came back empty: the upload
+    # replaces the whole table, so going ahead would wipe every customer and
+    # device name that yesterday's good run stored.
+    lookup_problems = []
+    if df_z_devices.empty:
+        lookup_problems.append("Zenduit Devices")
+    if df_account_name_lookup.empty:
+        lookup_problems.append("Accounts")
+    if lookup_problems:
+        _print_run_summary(df_base, df_no_customer_in_zenduone, day)
+        raise RuntimeError(
+            f"Zoho Analytics lookup returned no rows for: {', '.join(lookup_problems)}. "
+            f"Table '{ZOHO_TARGET_TABLE_NAME}' was NOT replaced, so yesterday's data is still there."
+        )
 
     # ===== PUSH THE COMBINED TABLE INTO ZOHO ANALYTICS =====
     # Zoho is now the ONLY output (no Excel), which changes the failure
@@ -1131,6 +1203,14 @@ async def main():
         raise
 
     _print_run_summary(df_base, df_no_customer_in_zenduone, day)
+
+    # The table is loaded either way (the SIM list and device mapping are
+    # still valid), but a run without usage must not be green.
+    if usage_problem:
+        raise RuntimeError(
+            f"Monogoto usage for {day} was NOT loaded: {usage_problem}. The table was "
+            f"loaded with Monogoto_MB_Usage left blank."
+        )
 
 
 # ==========================================================
